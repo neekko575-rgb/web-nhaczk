@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Overcooked: Premium Edition</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #111; font-family: 'Segoe UI', sans-serif; }
+
+        /* UI CAO CẤP */
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+        
+        /* BẢNG ĐIỂM NEON */
+        .hud-score {
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+            background: rgba(0, 0, 0, 0.8); color: #2ecc71;
+            padding: 10px 40px; border-radius: 30px;
+            font-size: 24px; font-weight: 900;
+            border: 2px solid #2ecc71;
+            box-shadow: 0 0 15px #2ecc71;
+            text-transform: uppercase;
+        }
+
+        /* THANH TIẾN ĐỘ NẤU (Gắn vào đầu bếp gas) */
+        .progress-bar {
+            position: absolute; width: 60px; height: 8px;
+            background: #333; border: 1px solid #fff; border-radius: 4px;
+            display: none; pointer-events: none;
+            box-shadow: 0 0 5px rgba(0,0,0,0.5);
+        }
+        .progress-fill { height: 100%; background: #f1c40f; width: 0%; transition: width 0.1s linear; }
+
+        /* BONG BÓNG KHÁCH HÀNG */
+        .customer-bubble {
+            position: absolute; background: white; color: black;
+            padding: 8px 12px; border-radius: 15px; font-weight: bold;
+            font-size: 14px; border: 2px solid #333;
+            transform: translate(-50%, -150%); display: none;
+            box-shadow: 2px 2px 0px rgba(0,0,0,0.2);
+        }
+        .customer-bubble::after {
+            content: ''; position: absolute; bottom: -6px; left: 50%; transform: translateX(-50%);
+            border-width: 6px 6px 0; border-style: solid; border-color: #333 transparent transparent transparent;
+        }
+
+        /* HƯỚNG DẪN */
+        .controls {
+            position: absolute; bottom: 20px; width: 100%; text-align: center;
+            color: #aaa; font-size: 14px; letter-spacing: 1px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <div class="hud-score">DOANH THU: <span id="score">0</span>$</div>
+        <div class="controls">WASD: Di chuyển | SHIFT: Lướt | SPACE: Tương tác | F: Ném</div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import * as CANNON from 'cannon-es';
+
+        // --- CẤU HÌNH ---
+        const CFG = {
+            SPEED: 7,
+            DASH_SPEED: 20,
+            COOK_TIME: 300, // 300 frames ~ 5 giây
+            CUSTOMER_SPAWN_RATE: 500 // frames
+        };
+
+        // --- GLOBAL VARIABLES ---
+        let scene, camera, renderer, world;
+        let player, playerBody;
+        let items = [], stations = [], customers = [];
+        let heldItem = null;
+        let score = 0;
+        let frameCount = 0;
+        
+        let raycaster = new THREE.Raycaster();
+        let inputDir = new THREE.Vector3(0,0,1);
+        const keys = { w:0, a:0, s:0, d:0, shift:0 };
+
+        init();
+        animate();
+
+        function init() {
+            // 1. SCENE & LIGHTING (Đồ họa xịn)
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x1e272e); // Màu tối sang trọng
+            
+            // Ánh sáng môi trường mềm
+            const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+            scene.add(ambient);
+            
+            // Ánh sáng chính (Tạo bóng đổ sắc nét)
+            const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+            sun.position.set(5, 15, 10);
+            sun.castShadow = true;
+            sun.shadow.mapSize.width = 2048; sun.shadow.mapSize.height = 2048;
+            sun.shadow.bias = -0.001;
+            scene.add(sun);
+
+            // Ánh sáng Neon (Hiệu ứng Messenger)
+            const spot = new THREE.PointLight(0xf39c12, 2, 20); // Đèn vàng ấm khu bếp
+            spot.position.set(0, 5, -2);
+            scene.add(spot);
+
+            // 2. CAMERA (Góc nhìn Frontal 2.5D chuẩn Overcooked)
+            const aspect = window.innerWidth / window.innerHeight;
+            const d = 14;
+            camera = new THREE.OrthographicCamera(-d * aspect, d * aspect, d, -d, 1, 1000);
+            // Đặt camera cao lên và lùi về sau, nhìn thẳng vào tâm
+            camera.position.set(0, 15, 15); 
+            camera.lookAt(0, 0, 0);
+
+            // 3. RENDERER
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap; // Bóng đổ mềm mịn
+            document.body.appendChild(renderer.domElement);
+
+            // 4. PHYSICS
+            world = new CANNON.World();
+            world.gravity.set(0, -20, 0);
+            const matBase = new CANNON.Material();
+            const matPlayer = new CANNON.Material();
+            world.addContactMaterial(new CANNON.ContactMaterial(matBase, matPlayer, { friction: 0.0, restitution: 0.0 }));
+
+            // --- TẠO MÔI TRƯỜNG ---
+            createFloor(matBase);
+            createPlayer(matPlayer);
+
+            // --- LEVEL DESIGN (Bếp chữ U) ---
+            // Trái: Thùng Cà Chua + Bàn
+            createStation(-5, 0, -2, 0xe74c3c, "CRATE_TOMATO", "🍅");
+            createStation(-5, 0, 2, 0x95a5a6, "COUNTER");
+
+            // Giữa: Bếp Nấu
+            createStation(-2, 0, -2, 0xf1c40f, "STOVE"); // Bếp 1
+            createStation(2, 0, -2, 0xf1c40f, "STOVE");  // Bếp 2
+
+            // Phải: Thùng Thịt + Bàn
+            createStation(5, 0, -2, 0x8e44ad, "CRATE_MEAT", "🥩");
+            createStation(5, 0, 2, 0x95a5a6, "COUNTER");
+
+            // Dưới: Giao hàng
+            createStation(0, 0, 4, 0x2ecc71, "DELIVERY", "GIAO HÀNG");
+
+            // Tường chắn
+            createWall(0, 0, -4, 14, 1);
+            createWall(-6, 0, 0, 1, 10);
+            createWall(6, 0, 0, 1, 10);
+            createWall(0, 0, 6, 14, 1);
+
+            // Events
+            window.addEventListener('resize', onResize);
+            window.addEventListener('keydown', e => handleKey(e, true));
+            window.addEventListener('keyup', e => handleKey(e, false));
+        }
+
+        // --- CÁC HÀM TẠO OBJECT ---
+        function createFloor(mat) {
+            // Tạo Texture sàn Caro xịn
+            const canvas = document.createElement('canvas');
+            canvas.width = 512; canvas.height = 512;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#2c3e50'; ctx.fillRect(0,0,512,512);
+            ctx.fillStyle = '#34495e'; 
+            for(let y=0; y<4; y++) for(let x=0; x<4; x++) if((x+y)%2===0) ctx.fillRect(x*128, y*128, 128, 128);
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(4, 4);
+
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(30, 20), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.5, metalness: 0.1 }));
+            mesh.rotation.x = -Math.PI/2;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+
+            const body = new CANNON.Body({ type: CANNON.Body.STATIC, shape: new CANNON.Plane(), material: mat });
+            body.quaternion.setFromEuler(-Math.PI/2, 0, 0);
+            world.addBody(body);
+        }
+
+        function createPlayer(mat) {
+            player = new THREE.Group();
+            
+            // Thân (Áo trắng đầu bếp)
+            const bodyMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1, 8), new THREE.MeshStandardMaterial({color: 0xffffff}));
+            bodyMesh.position.y = 0.5; bodyMesh.castShadow = true;
+            
+            // Khăn quàng cổ
+            const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.1, 8, 20), new THREE.MeshStandardMaterial({color: 0xe74c3c}));
+            scarf.rotation.x = Math.PI/2; scarf.position.y = 0.9;
+
+            // Đầu + Mũ
+            const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.4), new THREE.MeshStandardMaterial({color: 0xffccaa}));
+            headMesh.position.y = 1.2;
+            const hatMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 0.5), new THREE.MeshStandardMaterial({color: 0xffffff}));
+            hatMesh.position.y = 1.6;
+
+            player.add(bodyMesh, scarf, headMesh, hatMesh);
+            scene.add(player);
+
+            playerBody = new CANNON.Body({ mass: 60, shape: new CANNON.Cylinder(0.5, 0.5, 1, 8), position: new CANNON.Vec3(0, 3, 0), fixedRotation: true, material: mat });
+            playerBody.linearDamping = 0.9;
+            world.addBody(playerBody);
+        }
+
+        function createStation(x, y, z, color, type, labelText) {
+            const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 1.2, 2), new THREE.MeshStandardMaterial({ color: color, roughness: 0.2 }));
+            mesh.position.set(x, 0.6, z);
+            mesh.castShadow = true; mesh.receiveShadow = true;
+
+            // Tạo UI Thanh nấu ăn (cho Bếp)
+            let uiBar = null;
+            if (type === 'STOVE') {
+                const burner = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.7, 0.1), new THREE.MeshStandardMaterial({color:0x111}));
+                burner.position.y = 0.65; mesh.add(burner);
+                
+                // HTML UI
+                const div = document.createElement('div');
+                div.className = 'progress-bar';
+                div.innerHTML = '<div class="progress-fill"></div>';
+                document.body.appendChild(div);
+                uiBar = div;
+            }
+
+            // Tạo Text nhãn (cho Thùng đồ)
+            if (labelText) {
+                // Đơn giản hóa bằng khối màu tượng trưng nếu không load font
+                const label = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.2, 0.8), new THREE.MeshBasicMaterial({color: 0xffffff}));
+                label.position.y = 0.8; 
+                if(type !== 'DELIVERY') mesh.add(label);
+            }
+
+            mesh.userData = { type, timer: 0, isCooking: false, ui: uiBar, item: null };
+            scene.add(mesh);
+            stations.push(mesh);
+
+            const body = new CANNON.Body({ mass: 0, position: new CANNON.Vec3(x, 0.6, z) });
+            body.addShape(new CANNON.Box(new CANNON.Vec3(1, 0.6, 1)));
+            world.addBody(body);
+        }
+
+        function createWall(x, y, z, w, d) {
+            const body = new CANNON.Body({ mass: 0, position: new CANNON.Vec3(x, 1, z) });
+            body.addShape(new CANNON.Box(new CANNON.Vec3(w/2, 2, d/2)));
+            world.addBody(body);
+        }
+
+        function spawnCustomer() {
+            if(customers.length >= 3) return;
+
+            // Khách hàng hình con nhộng (Capsule)
+            const mesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.4, 1, 4), new THREE.MeshStandardMaterial({color: Math.random() * 0xffffff}));
+            mesh.castShadow = true;
+            mesh.position.set(-8, 1, 5); // Xuất hiện bên trái
+            scene.add(mesh);
+
+            // UI Bong bóng Order
+            const bubble = document.createElement('div');
+            bubble.className = 'customer-bubble';
+            bubble.innerText = "Order: 🥩"; // Mặc định order thịt
+            document.body.appendChild(bubble);
+
+            customers.push({ mesh, bubble, state: 'WALKING', targetX: -2 + customers.length * 1.5 });
+        }
+
+        function createItem(type, pos) {
+            let color = type === 'MEAT' ? 0x8e44ad : (type === 'TOMATO' ? 0xe74c3c : 0xd35400); // Tím: Thịt sống, Cam: Chín
+            let geo = type === 'COOKED_MEAT' ? new THREE.CylinderGeometry(0.3, 0.3, 0.1, 10) : new THREE.BoxGeometry(0.5, 0.3, 0.5);
+            
+            const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color: color}));
+            mesh.castShadow = true;
+            scene.add(mesh);
+
+            const body = new CANNON.Body({ mass: 1, position: new CANNON.Vec3(pos.x, pos.y, pos.z) });
+            body.addShape(new CANNON.Box(new CANNON.Vec3(0.25, 0.15, 0.25)));
+            body.linearDamping = 0.5;
+            world.addBody(body);
+
+            const item = { mesh, body, type, isHeld: false };
+            items.push(item);
+            return item;
+        }
+
+        // --- LOGIC GAME ---
+        function handleKey(e, pressed) {
+            switch(e.code) {
+                case 'KeyW': keys.w = pressed ? 1 : 0; break;
+                case 'KeyS': keys.s = pressed ? 1 : 0; break;
+                case 'KeyA': keys.a = pressed ? 1 : 0; break;
+                case 'KeyD': keys.d = pressed ? 1 : 0; break;
+                case 'ShiftLeft': keys.shift = pressed ? 1 : 0; break;
+                case 'Space': if(pressed) interact(); break;
+                case 'KeyF': if(pressed) dropItem(true); break;
+            }
+        }
+
+        function getTarget() {
+            const origin = new THREE.Vector3(playerBody.position.x, 1, playerBody.position.z);
+            raycaster.set(origin, inputDir);
+            const intersects = raycaster.intersectObjects(stations);
+            return (intersects.length > 0 && intersects[0].distance < 2.5) ? intersects[0].object : null;
+        }
+
+        function interact() {
+            const target = getTarget();
+
+            // 1. TAY TRỐNG
+            if (!heldItem) {
+                // Nhặt dưới đất
+                const groundItem = items.find(i => !i.isHeld && i.mesh.position.distanceTo(player.position) < 2);
+                if (groundItem) { pickup(groundItem); return; }
+
+                // Tương tác bàn
+                if (target) {
+                    const s = target.userData;
+                    if (s.type === 'CRATE_TOMATO') pickup(createItem('TOMATO', player.position));
+                    if (s.type === 'CRATE_MEAT') pickup(createItem('MEAT', player.position));
+                    if (s.type === 'STOVE' && s.item) { // Lấy đồ đã nấu
+                         pickup(s.item);
+                         s.item = null; s.timer = 0; s.isCooking = false;
+                         s.ui.style.display = 'none';
+                    }
+                }
+            } 
+            // 2. ĐANG CẦM ĐỒ
+            else {
+                if (target) {
+                    const s = target.userData;
+                    // Đặt lên bếp
+                    if (s.type === 'STOVE' && !s.item && heldItem.type === 'MEAT') {
+                        dropItemToStation(target);
+                        return;
+                    }
+                    // Giao hàng
+                    if (s.type === 'DELIVERY' && heldItem.type === 'COOKED_MEAT') {
+                        deliverItem();
+                        return;
+                    }
+                }
+                // Ném/Thả
+                dropItem(false);
+            }
+        }
+
+        function pickup(item) {
+            heldItem = item; item.isHeld = true;
+            item.body.type = CANNON.Body.KINEMATIC;
+            item.body.collisionFilterGroup = 0;
+        }
+
+        function dropItem(forceThrow) {
+            if(!heldItem) return;
+            const item = heldItem;
+            const spawnPos = new THREE.Vector3(playerBody.position.x, 1.5, playerBody.position.z).add(inputDir.clone().multiplyScalar(1.2));
+            item.body.position.set(spawnPos.x, spawnPos.y, spawnPos.z);
+            item.body.type = CANNON.Body.DYNAMIC;
+            item.body.collisionFilterGroup = 1;
+            item.body.wakeUp();
+            
+            if(forceThrow) {
+                const f = inputDir.clone().multiplyScalar(12);
+                item.body.velocity.set(f.x, 5, f.z);
+            } else {
+                item.body.velocity.set(0,0,0);
+            }
+            item.isHeld = false; heldItem = null;
+        }
+
+        function dropItemToStation(stationMesh) {
+            // Biến item thành item của Station (nằm im)
+            const item = heldItem;
+            item.isHeld = false; heldItem = null;
+            item.body.type = CANNON.Body.KINEMATIC;
+            item.body.position.copy(stationMesh.position).add(new THREE.Vector3(0, 0.8, 0));
+            stationMesh.userData.item = item;
+            
+            // Nếu là thịt sống trên bếp -> Nấu
+            if(item.type === 'MEAT') stationMesh.userData.isCooking = true;
+        }
+
+        function deliverItem() {
+            // Xóa item
+            scene.remove(heldItem.mesh);
+            world.removeBody(heldItem.body);
+            items = items.filter(i => i !== heldItem);
+            heldItem = null;
+
+            // Xử lý khách
+            if(customers.length > 0 && customers[0].state === 'WAITING') {
+                const c = customers.shift();
+                scene.remove(c.mesh); c.bubble.remove(); // Khách biến mất (ăn xong)
+                score += 20;
+                document.getElementById('score').innerText = score;
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            world.step(1/60);
+            frameCount++;
+
+            // SPAWN KHÁCH
+            if(frameCount % CFG.CUSTOMER_SPAWN_RATE === 0) spawnCustomer();
+
+            // UPDATE PLAYER
+            let vx=0, vz=0;
+            if(keys.w) vz -= 1; if(keys.s) vz += 1; if(keys.a) vx -= 1; if(keys.d) vx += 1;
+            if(vx||vz) {
+                const len = Math.sqrt(vx*vx+vz*vz);
+                inputDir.set(vx/len, 0, vz/len);
+                playerBody.quaternion.setFromAxisAngle(new CANNON.Vec3(0,1,0), Math.atan2(vx, vz));
+            }
+            const speed = keys.shift ? CFG.DASH_SPEED : CFG.SPEED;
+            playerBody.velocity.x = vx ? (vx/Math.sqrt(vx*vx+vz*vz))*speed : 0;
+            playerBody.velocity.z = vz ? (vz/Math.sqrt(vx*vx+vz*vz))*speed : 0;
+            
+            player.position.copy(playerBody.position); player.position.y -= 1; player.quaternion.copy(playerBody.quaternion);
+
+            // UPDATE ITEMS
+            items.forEach(i => {
+                if(i.isHeld) {
+                    i.body.position.copy(playerBody.position).add(new THREE.Vector3(0, 1.5, 0));
+                    i.body.quaternion.copy(playerBody.quaternion);
+                }
+                i.mesh.position.copy(i.body.position); i.mesh.quaternion.copy(i.body.quaternion);
+            });
+
+            // UPDATE STATIONS (COOKING)
+            stations.forEach(s => {
+                const d = s.userData;
+                if(d.isCooking && d.item) {
+                    d.timer++;
+                    d.ui.style.display = 'block';
+                    
+                    // Cập nhật vị trí thanh UI
+                    const vec = s.position.clone().add(new THREE.Vector3(0, 1.5, 0)).project(camera);
+                    const x = (vec.x * .5 + .5) * window.innerWidth;
+                    const y = (vec.y * -.5 + .5) * window.innerHeight;
+                    d.ui.style.left = (x - 30) + 'px'; d.ui.style.top = y + 'px';
+                    d.ui.children[0].style.width = (d.timer / CFG.COOK_TIME * 100) + '%';
+
+                    // Nấu xong
+                    if(d.timer >= CFG.COOK_TIME) {
+                        d.isCooking = false; d.timer = 0; d.ui.style.display = 'none';
+                        // Đổi màu thịt
+                        d.item.mesh.material.color.setHex(0xd35400); // Màu cam (Chín)
+                        d.item.type = 'COOKED_MEAT';
+                    }
+                }
+            });
+
+            // UPDATE CUSTOMERS
+            customers.forEach(c => {
+                if(c.state === 'WALKING') {
+                    c.mesh.position.x += 0.05;
+                    if(c.mesh.position.x >= c.targetX) c.state = 'WAITING';
+                }
+                // Update UI Bubble Position
+                const vec = c.mesh.position.clone().add(new THREE.Vector3(0, 2, 0)).project(camera);
+                c.bubble.style.display = 'block';
+                c.bubble.style.left = ((vec.x * .5 + .5) * window.innerWidth) + 'px';
+                c.bubble.style.top = ((vec.y * -.5 + .5) * window.innerHeight) + 'px';
+            });
+
+            renderer.render(scene, camera);
+        }
+
+        function onResize() {
+            const aspect = window.innerWidth / window.innerHeight;
+            const d = 14;
+            camera.left = -d * aspect; camera.right = d * aspect;
+            camera.top = d; camera.bottom = -d;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
